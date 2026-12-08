@@ -50,6 +50,19 @@ export function createCart(storage) {
       write(next);
       return true;
     },
+    replace(lines) {
+      if (!Array.isArray(lines) || lines.length > 12) return false;
+      const next = new Map();
+      for (const line of lines) {
+        if (!line || typeof line.sku !== 'string' || !/^[a-z][a-z0-9-]{0,47}$/.test(line.sku) ||
+            !Number.isInteger(line.quantity) || line.quantity < 1 || line.quantity > 300 ||
+            typeof line.name !== 'string' || typeof line.unit !== 'string') return false;
+        next.set(line.sku,{sku:line.sku,name:line.name,unit:line.unit,quantity:line.quantity});
+      }
+      if (next.size < 1) return false;
+      write(next);
+      return true;
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);

@@ -8,6 +8,8 @@ const issues = {
   BAND_UNAVAILABLE:'线路无法承运该温层',UNAVAILABLE:'符合发运日及保质期的库存不足',
 };
 
+const actorKey = 'harvest-actor-v1';
+
 function shipment(item) {
   return [
     item.band === 'chilled' ? '冷藏' : '常温',businessDay(item.dispatch),
@@ -15,7 +17,7 @@ function shipment(item) {
   ];
 }
 
-function displayQuote(quote) {
+export function displayQuote(quote) {
   const container = element('div','',{id:'quote-result','data-feasible':quote.ready});
   const rows = quote.lines.map(row => {
     let detail;
@@ -34,7 +36,7 @@ function displayQuote(quote) {
   return container;
 }
 
-function displayReceipt(receipt) {
+export function displayReceipt(receipt) {
   const section = element('section','',{id:'receipt','data-number':receipt.number});
   section.append(element('h3','已确认 · '+receipt.number),
     element('p',receipt.destination+' · '+businessDay(receipt.day)),
@@ -47,6 +49,10 @@ function displayReceipt(receipt) {
       href:'/api/packing/'+encodeURIComponent(receipt.requestId),id:'packing-download',download:'',
     }));
   return section;
+}
+
+function sealed(value) {
+  return JSON.stringify(value);
 }
 
 export function mount(host, cart) {
@@ -65,13 +71,16 @@ export function mount(host, cart) {
     restore.value = '';
   }
   const recover = action('找回单据',lookup,{id:'recover'});
+  const sharedOpen = action('跨设备继续',openShared,{id:'shared-open'});
   const controller = new AbortController();
   let dirty = 0;
   let loaded = false;
   let running = false;
   let active = null;
+  let activeInput = null;
   let disposed = false;
   let recoveryId = 0;
+  let shared = null;
 
   function controls() {
     if (disposed) return;
@@ -80,11 +89,92 @@ export function mount(host, cart) {
     destination.disabled = !loaded || running;
     day.disabled = running;
     for (const control of selection.querySelectorAll('input,button')) control.disabled = running;
+    shared?.controls?.(running);
+  }
+
+  function currentInput() {
+    return {destination:destination.value,day:Number(day.value),
+      lines:cart.selection().map(({sku,quantity}) => ({sku,quantity}))};
+  }
+
+  function conditions() {
+    return {destination:destination.value,day:Number(day.value)};
+  }
+
+  function evidence() {
+    if (!active || !activeInput) return null;
+    return sealed(activeInput) === sealed(currentInput()) ?
+      {proof:active.proof,pickup:active.pickup} : null;
+  }
+
+  function adopt(view) {
+    if (view.conditions.destination === null || view.conditions.day === null) {
+      status.textContent = '共享草稿尚未选择配送条件';
+      return false;
+    }
+    const known = new Map(cart.selection().map(row => [row.sku,row]));
+    const missing = view.lines.filter(line => !known.has(line.sku));
+    if (missing.length || !cart.replace(view.lines.map(line => ({...known.get(line.sku),...line})))) {
+      status.textContent = '共享草稿含本机尚未加入的展品，请先在目录加入后恢复';
+      return false;
+    }
+    destination.value = view.conditions.destination;
+    day.value = view.conditions.day;
+    dirty++;
+    active = null;
+    result.replaceChildren();
+    status.textContent = '已恢复共享草稿 · 版本 '+view.revision+'，请按当前条件核算';
+    render();
+    controls();
+    return true;
+  }
+
+  const sharedApi = {
+    cart,current:currentInput,conditions,evidence,adopt,refresh:() => refresh(),
+    setStatus(text) { status.textContent = text; },
+    notify(text) {
+      status.textContent = text;
+      render();
+    },
+  };
+
+  function openShared() {
+    performance.mark('shared-open-start');
+    document.body.dataset.shared = 'opening';
+    if (shared) {
+      performance.mark('shared-open-ready');
+      shared.reveal();
+      return;
+    }
+    const panel = element('section','',{id:'shared-panel','aria-label':'跨设备共享草稿',hidden:''});
+    const notice = element('p','正在加载跨设备功能',{role:'status'});
+    panel.append(notice);
+    host.after(panel);
+    import('./shared.js').then(feature => {
+      shared = feature.mount(panel,sharedApi);
+      shared.actor(actorName());
+      shared.ready?.();
+      performance.mark('shared-open-ready');
+      if (document.body.dataset.draft === 'ready') performance.mark('draft-editable');
+      controls();
+    }).catch(error => {
+      panel.hidden = false;
+      notice.textContent = error.message;
+    });
+  }
+
+  function actorName() {
+    try {
+      return sessionStorage.getItem(actorKey) ?? '';
+    } catch {
+      return '';
+    }
   }
 
   function change() {
     dirty++;
     active = null;
+    activeInput = null;
     result.replaceChildren();
     if (loaded) status.textContent = '请按当前采购条件重新核算';
     controls();
@@ -109,28 +199,27 @@ export function mount(host, cart) {
     controls();
   }
 
-  function currentInput() {
-    const lines = cart.selection().map(({sku,quantity}) => ({sku,quantity}));
-    return {destination:destination.value,day:Number(day.value),lines};
-  }
-
   async function refresh() {
     if (!loaded || running || !cart.count()) return;
     const token = ++dirty;
+    const input = currentInput();
     active = null;
+    activeInput = null;
     running = true;
     controls();
     status.textContent = '正在核算';
     performance.mark('quote-submit');
     try {
-      const version = await request('/api/quote',{data:currentInput(),signal:controller.signal});
+      const version = await request('/api/quote',{data:input,signal:controller.signal});
       if (disposed || token !== dirty) return;
       result.replaceChildren(displayQuote(version));
       if (version.ready) {
         active = {requestId:'req-'+crypto.randomUUID(),pickup:version.pickup,proof:version.proof};
+        activeInput = input;
       }
       status.textContent = version.ready ? '可提交本次承诺' : '请调整采购量或配送条件';
       performance.mark('quote-result');
+      shared?.quoted(version,version.ready ? {proof:version.proof,pickup:version.pickup} : null);
     } catch (error) {
       if (!disposed) status.textContent = error.message;
     } finally {
@@ -158,13 +247,16 @@ export function mount(host, cart) {
       if (disposed || token !== dirty) return;
       result.replaceChildren(displayReceipt(completed));
       active = null;
+      activeInput = null;
       status.textContent = completed.repeated ? '已找回原确认单据' : '已取得库存承诺';
       performance.mark('purchase-result');
+      await shared?.confirmed(completed,pending.requestId);
     } catch (error) {
       if (disposed || token !== dirty) return;
       status.textContent = error.message;
       if (error.code === 'QUOTE_CHANGED') {
         active = null;
+        activeInput = null;
         result.replaceChildren(displayQuote(error.detail));
         status.textContent = '报价已变化，请核算后再次确认';
       }
@@ -187,6 +279,7 @@ export function mount(host, cart) {
       if (disposed || token !== recoveryId || version !== dirty) return;
       result.replaceChildren(displayReceipt(receipt));
       active = null;
+      activeInput = null;
       status.textContent = '已找回原确认单据';
       controls();
     } catch (error) {
@@ -199,6 +292,7 @@ export function mount(host, cart) {
   day.addEventListener('change',change);
   host.replaceChildren(element('h2','采购单'),selection,
     labelled('配送地',destination),labelled('到货日',day),quote,place,status,result,
+    sharedOpen,
     element('h3','查询已确认单据'),labelled('确认编号',restore),recover);
   render();
   request('/api/delivery',{signal:controller.signal}).then(({destinations}) => {
@@ -214,6 +308,7 @@ export function mount(host, cart) {
   return () => {
     disposed = true;
     controller.abort();
+    shared?.dispose?.();
     unsubscribe();
   };
 }

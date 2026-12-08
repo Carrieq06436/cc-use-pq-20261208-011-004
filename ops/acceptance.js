@@ -2,7 +2,7 @@ import {mkdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {build} from './build.js';
 import {exercise,openChromium} from './browser.js';
-import {checkBudget} from './trace.js';
+import {checkBudget,checkShared} from './trace.js';
 import {compareProfiles} from './compare.js';
 
 export async function measure(root) {
@@ -23,7 +23,8 @@ export async function measure(root) {
     await browser.close();
   }
   const comparisons = compareProfiles(manifests,profiles);
-  const result = {manifests,profiles,comparisons};
+  const shared = checkShared(profiles,manifests);
+  const result = {manifests,profiles,comparisons,shared};
   const report = join(root,'browser-report.json');
   await writeFile(report,JSON.stringify(result,null,2)+'\n');
   checkBudget(manifests,profiles);
@@ -38,6 +39,10 @@ export async function measure(root) {
       '竞争确认 '+profile.commitMs.toFixed(1)+' ms',
       '主线程阻塞 '+metrics.blocking.toFixed(1)+' ms',
     ].join(' · '));
+  }
+  for (const entry of shared) {
+    console.log(entry.workload+' 共享草稿打开到可编辑 '+entry.openMs.toFixed(1)+
+      ' ms · 首次恢复传输 '+entry.transfer+' B · 重复打开请求 '+entry.repeatOpen);
   }
   for (const entry of comparisons) {
     console.log(entry.workload+' 实际首屏节省 '+entry.savedBytes+' B · 批次打开差值 '+

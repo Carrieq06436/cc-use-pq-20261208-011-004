@@ -45,6 +45,52 @@ export function boundStage(measurement, manifest) {
   };
 }
 
+export function sharedEvidence(raw, {reopened,requests}) {
+  const marks = raw.marks ?? {};
+  const openedAt = marks['shared-open-start'] ?? marks['observed-open'];
+  const editableAt = marks['draft-ready'];
+  const resourceBytes = (raw.assets ?? []).filter(entry => entry.path.startsWith('/assets/') &&
+    entry.path.includes('shared'));
+  const draftCalls = (requests ?? []).filter(item => item.path.startsWith('/api/drafts'));
+  const openMs = Number.isFinite(openedAt) && Number.isFinite(editableAt) && editableAt >= openedAt ?
+    editableAt-openedAt : null;
+  const transfer = resourceBytes.reduce((sum,entry) => sum+entry.network,0);
+  return {
+    openMs,draftAssetBytes:transfer,
+    answers:Number.isFinite(editableAt),
+    firstOpenTransfer:transfer,
+    repeatOpenRequests:reopened?.extra?.length ?? 0,
+    repeatOpenApi:(reopened?.extra ?? []).filter(path => path.startsWith('/api/drafts')).length,
+    createCalls:draftCalls.length,
+    createBytes:draftCalls.reduce((sum,item) => sum+item.network,0),
+    api:draftCalls.map(item => item.path),
+    reopened:Boolean(reopened),
+  };
+}
+
+export function checkShared(profiles, manifests) {
+  for (const profile of profiles) {
+    const shared = profile.shared?.draft;
+    if (!shared) throw new Error('缺少跨设备恢复样本：'+profile.workload);
+    if (!shared.answers || shared.openMs === null || shared.openMs > 7500) {
+      throw new Error('共享草稿打开到可编辑超出上限：'+profile.workload);
+    }
+    if (profile.shared.firstViewLoaded) throw new Error('普通首屏提前加载了跨设备功能');
+    if (shared.repeatOpenRequests !== 0) throw new Error('重复打开共享草稿产生了额外请求');
+    if (!shared.api.length) throw new Error('建立共享草稿没有真实网络记录');
+    const split = manifests.find(item => item.mode === 'split');
+    if (!profile.shared.files.length || !split) throw new Error('共享草稿未形成独立按需发布');
+    for (const name of profile.shared.files) {
+      if (split.initial.includes(name)) throw new Error('共享草稿进入了首屏闭包');
+    }
+  }
+  return profiles.map(profile => ({
+    workload:profile.workload,mode:profile.mode,openMs:profile.shared.draft.openMs,
+    transfer:profile.shared.draft.firstOpenTransfer,files:profile.shared.files,
+    repeatOpen:profile.shared.draft.repeatOpenRequests,
+  }));
+}
+
 export function checkBudget(manifests, profiles) {
   const full = manifests.find(item => item.mode === 'full');
   const split = manifests.find(item => item.mode === 'split');

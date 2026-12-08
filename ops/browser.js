@@ -1,7 +1,7 @@
 import {chromium} from 'playwright-core';
 import {access,readFile} from 'node:fs/promises';
 import {strict as assert} from 'node:assert';
-import {boundStage,collectPage,interactiveEvidence,observePage} from './trace.js';
+import {boundStage,collectPage,interactiveEvidence,observePage,sharedEvidence} from './trace.js';
 import {startMarket} from '../market/http.js';
 
 export async function openChromium() {
@@ -65,6 +65,46 @@ async function waitProposal(page, ready) {
   return item.textContent();
 }
 
+async function openShared(page) {
+  await page.locator('#shared-open').click();
+  await page.locator('#shared-panel [id="shared-key"]').waitFor();
+}
+
+// Cross-device recovery is an explicit, on-demand path: the first normal
+// catalogue visit must not load it, and a repeated open must hit no network.
+async function sharedDraft(page) {
+  const openedAt = await page.evaluate(() => performance.now());
+  await openShared(page);
+  await page.locator('#shared-actor').fill('手机');
+  await page.locator('#shared-actor').dispatchEvent('change');
+  await page.locator('#shared-create').click();
+  await page.waitForFunction(() => document.querySelector('#shared-key')?.value.startsWith('draft-'));
+  await page.locator('#shared-editor [data-shared-quantity]').first().waitFor();
+  const key = await page.locator('#shared-key').inputValue();
+  const opened = await page.evaluate(start => {
+    const marks = Object.fromEntries(performance.getEntriesByType('mark').map(entry => [entry.name,entry.startTime]));
+    const resources = performance.getEntriesByType('resource').map(entry => ({
+      path:new URL(entry.name).pathname,network:entry.transferSize,start:entry.startTime,
+    }));
+    marks['observed-open'] = start;
+    return {marks,resources};
+  },openedAt);
+  const again = await page.evaluate(async () => {
+    const before = performance.getEntriesByType('resource').length;
+    document.querySelector('#shared-close').click();
+    document.querySelector('#shared-open').click();
+    await new Promise(done => setTimeout(done,120));
+    const resources = performance.getEntriesByType('resource');
+    return {
+      extra:resources.slice(before).map(entry => new URL(entry.name).pathname),
+      drafts:resources.filter(entry => entry.name.includes('/api/drafts'))
+        .map(entry => ({path:new URL(entry.name).pathname,network:entry.transferSize})),
+    };
+  });
+  return {key,draft:sharedEvidence({marks:opened.marks,assets:opened.resources},
+    {reopened:again,requests:again.drafts})};
+}
+
 export async function exercise(browser,directory,workload) {
   const extra = workload === 'slow-mobile' ? 100 : 0;
   const server = await startMarket(directory,{extra});
@@ -126,9 +166,15 @@ export async function exercise(browser,directory,workload) {
     assert.equal(recovery?.status,200);
     assert.equal(api.filter(item => item.path === '/api/orders' && item.status === 409).length,1);
     assert.deepEqual(errors,[]);
+    const share = await sharedDraft(second.page);
+    const shareRequests = server.requests.filter(item => item.path.startsWith('/api/drafts'));
     return {workload,cards,mode:server.manifest.mode,browser:browser.version(),commitMs,metrics,phases,
       recovery:{path:recovery.path,modal:previewMetrics.marks['purchase-ready'],original,recovered},
-      api,observed:'公开目录、旧报价409、晚批次重新确认与找回单据均正确'};
+      shared:{key:share.key,draft:share.draft,requests:shareRequests.length,
+        firstViewLoaded:Boolean(metrics.startupJavaScript.some(name => name.includes('shared'))),
+        files:Object.entries(server.manifest.assets).filter(([,item]) => item.feature?.includes('shared.js'))
+          .map(([name]) => name)},
+      api,observed:'公开目录、旧报价409、晚批次重新确认、找回单据与跨设备共享草稿均正确'};
   } finally {
     for (const context of contexts) await context.close();
     await server.close();
